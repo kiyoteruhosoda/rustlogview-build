@@ -1,24 +1,4 @@
-# Runs RustEdit's CI (and, for main, its release build) on this public repository, so that the
-# private source repository kiyoteruhosoda/RustLogView spends no Actions minutes on it.
-#
-# Why: GitHub counts Windows minutes double, and private repositories share a 2,000-minute monthly
-#   allowance. RustLogView's Windows CI alone used it up in November 2026 and every job stopped.
-#   Public repositories are free. The owner chose this builder (2026-11-30) and chose to keep the
-#   source private; it is read here with a read-only deploy key (secret SOURCE_DEPLOY_KEY).
-#   The built exe is public on this repository's Release for a while (same as clipboardmanager-build).
-#
-# Flow:
-#   1. RustLogView's ci.yml (a few seconds on ubuntu) dispatches this workflow for every pull request
-#      push and every push to main, giving the commit to test (`sha`) and the commit to report on
-#      (`status_sha`; for a pull request the merge commit is tested, its head is reported on).
-#   2. The jobs post commit statuses "quality-gate" and "windows" (and "release" for main) back to
-#      RustLogView with the secret SOURCE_TOKEN (fine-grained: Commit statuses read/write on
-#      RustLogView), so the pull request shows red or green as before.
-#   3. For main (`release: true`) the Windows job also builds rustedit.exe and packs it with Velopack, and
-#      when both gates are green the publish job puts the update bundle and the Setup/Portable zips
-#      on a Release (tag build-<sha>) here.
-#      The home side copies them to Garage (artifacts/rustedit/, files/rustlogview/).
-#      Every release attempt writes status.json on the branch "status" so the home side can alert.
+# Builds and tests RustEdit, and packages releases.
 name: check
 
 on:
