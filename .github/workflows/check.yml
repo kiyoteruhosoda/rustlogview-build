@@ -1,0 +1,283 @@
+# Runs RustEdit's CI (and, for main, its release build) on this public repository, so that the
+# private source repository kiyoteruhosoda/RustLogView spends no Actions minutes on it.
+#
+# Why: GitHub counts Windows minutes double, and private repositories share a 2,000-minute monthly
+#   allowance. RustLogView's Windows CI alone used it up in November 2026 and every job stopped.
+#   Public repositories are free. The owner chose this builder (2026-11-30) and chose to keep the
+#   source private; it is read here with a read-only deploy key (secret SOURCE_DEPLOY_KEY).
+#   The built exe is public on this repository's Release for a while (same as clipboardmanager-build).
+#
+# Flow:
+#   1. RustLogView's ci.yml (a few seconds on ubuntu) dispatches this workflow for every pull request
+#      push and every push to main, giving the commit to test (`sha`) and the commit to report on
+#      (`status_sha`; for a pull request the merge commit is tested, its head is reported on).
+#   2. The jobs post commit statuses "quality-gate" and "windows" (and "release" for main) back to
+#      RustLogView with the secret SOURCE_TOKEN (fine-grained: Commit statuses read/write on
+#      RustLogView), so the pull request shows red or green as before.
+#   3. For main (`release: true`) the Windows job also builds rustedit.exe and packs it with Velopack, and
+#      when both gates are green the publish job puts the update bundle and the Setup/Portable zips
+#      on a Release (tag build-<sha>) here.
+#      The home side copies them to Garage (artifacts/rustedit/, files/rustlogview/).
+#      Every release attempt writes status.json on the branch "status" so the home side can alert.
+name: check
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit of RustLogView to test (empty: head of main)"
+        required: false
+        default: ""
+      status_sha:
+        description: "Commit to post the statuses on (empty: same as sha; none: do not post)"
+        required: false
+        default: ""
+      release:
+        description: "Also build the release packages and put them on a Release"
+        type: boolean
+        default: false
+      label:
+        description: "Shown in the run name (e.g. PR #139 or main)"
+        required: false
+        default: ""
+
+run-name: "check ${{ inputs.label }} ${{ inputs.sha }}"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: check-${{ inputs.status_sha || inputs.sha || 'main' }}
+  cancel-in-progress: true
+
+env:
+  SOURCE_REPO: kiyoteruhosoda/RustLogView
+  CARGO_TERM_COLOR: always
+
+jobs:
+  pick:
+    name: Pick the commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.pick.outputs.sha }}
+      status_sha: ${{ steps.pick.outputs.status_sha }}
+    steps:
+      - name: Resolve the commits and mark them pending
+        id: pick
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_STATUS_SHA: ${{ inputs.status_sha }}
+          RELEASE: ${{ inputs.release }}
+          DEPLOY_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          sha="$INPUT_SHA"
+          if [ -z "$sha" ]; then
+            key="$RUNNER_TEMP/deploy_key"
+            printf '%s\n' "$DEPLOY_KEY" > "$key"
+            chmod 600 "$key"
+            sha=$(GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+              git ls-remote "git@github.com:$SOURCE_REPO.git" refs/heads/main | cut -f1)
+            rm -f "$key"
+          fi
+          [ -n "$sha" ] || { echo "Could not read the head of main"; exit 1; }
+          status_sha="${INPUT_STATUS_SHA:-$sha}"
+          [ "$status_sha" = none ] && status_sha=""
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "status_sha=$status_sha" >> "$GITHUB_OUTPUT"
+          [ -n "$status_sha" ] || exit 0
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::SOURCE_TOKEN is not set; statuses are not posted to $SOURCE_REPO"
+            exit 0
+          fi
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          contexts="quality-gate windows"
+          [ "$RELEASE" = true ] && contexts="$contexts release"
+          for c in $contexts; do
+            gh api -X POST "repos/$SOURCE_REPO/statuses/$status_sha" \
+              -f state=pending -f context="$c" -f target_url="$url" \
+              -f description="Running on rustlogview-build" >/dev/null
+          done
+
+  # Linux-side quality gate (moved from RustLogView ci.yml).
+  quality-gate:
+    needs: pick
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.pick.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+
+      # The version is pinned here (same as the former rust:1.98-slim image).
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: "1.98"
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: build (all targets)
+        run: cargo build --workspace --all-targets
+
+      - name: test
+        run: cargo test --workspace
+
+      # Dependency boundary of the edicore engine (edicore spec §2.2 / §11.4): the
+      # platform-independent crates must not depend on windows/winapi crates, or they could no
+      # longer be unit tested without a real machine. `--target all` also catches per-target
+      # cfg(windows) dependencies; the output goes to a file first so a failing cargo tree fails the step.
+      - name: edicore dependency boundary (platform-independent crates)
+        run: |
+          for crate in edicore-text edicore-layout edicore-render edicore-view edicore-syntax; do
+            cargo tree -p "$crate" -e normal --target all --prefix none > "/tmp/$crate-deps.txt"
+            if awk '{print $1}' "/tmp/$crate-deps.txt" | grep -qE '^(windows([-_]|$)|winapi)'; then
+              echo "::error::$crate must not depend on windows/winapi crates (spec §2.2 / §11.4)"
+              cat "/tmp/$crate-deps.txt"
+              exit 1
+            fi
+          done
+
+  # Real Windows job (moved from RustLogView ci.yml and release.yml): links the Windows-only crates,
+  # opens a window and presents a Direct2D frame (WARP, no GPU). For main it then builds the release.
+  windows:
+    needs: pick
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.pick.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          # The version is derived from the commit count (0.4.<n>).
+          fetch-depth: ${{ inputs.release && '0' || '1' }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: build (all targets)
+        run: cargo build --workspace --all-targets --all-features
+
+      # The window and the clipboard are process-wide, so run single-threaded.
+      - name: test
+        run: cargo test --workspace --all-features -- --test-threads=1
+
+      - name: build (release)
+        if: inputs.release
+        run: cargo build --release -p rustedit
+
+      # Same packaging as the former release.yml: Velopack Setup (wrapped in a zip, since share
+      # cannot serve .exe), Portable and the update files.
+      - name: installer and update packages (Velopack)
+        id: version
+        if: inputs.release
+        shell: pwsh
+        run: |
+          $count = git rev-list --count HEAD
+          $ver = "0.4.$count"
+          $pack = "target/velopack-pack"
+          New-Item -ItemType Directory -Force -Path $pack | Out-Null
+          Copy-Item target/release/rustedit.exe $pack/
+          Copy-Item LICENSE, README.md, docs/rustedit_ja.md, assets/fonts/OFL-Iosevka.txt $pack/
+          dotnet tool install -g vpk --version 1.2.158
+          vpk pack --packId RustEdit --packVersion $ver --packTitle RustEdit --packDir $pack --mainExe rustedit.exe --icon assets/rustedit.ico --outputDir Releases
+          Compress-Archive -Path Releases/RustEdit-win-Setup.exe -DestinationPath Releases/RustEdit-win-Setup.zip -Force
+          Remove-Item Releases/RustEdit-win-Setup.exe
+          Get-ChildItem Releases | Format-Table Name, Length
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Keep the packages for the publish job
+        if: inputs.release
+        uses: actions/upload-artifact@v4
+        with:
+          name: Releases
+          path: Releases/*
+          retention-days: 3
+
+  # Only when both gates are green.
+  publish:
+    needs: [pick, quality-gate, windows]
+    if: inputs.release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Releases
+          path: Releases
+
+      - name: Put on a Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.pick.outputs.sha }}
+          VERSION: ${{ needs.windows.outputs.version }}
+        run: |
+          (cd Releases && sha256sum * > SHA256SUMS)
+          printf 'version: %s\nsource commit: %s\n' "$VERSION" "$SHA" > notes.txt
+          gh release delete "build-$SHA" -R "$GITHUB_REPOSITORY" --cleanup-tag -y 2>/dev/null || true
+          gh release create "build-$SHA" Releases/* -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "RustEdit $VERSION" --notes-file notes.txt
+          # Keep only the latest (the home side pulls the latest only).
+          gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName -q '.[].tagName' \
+            | { grep -vx "build-$SHA" || true; } \
+            | while read -r t; do gh release delete "$t" -R "$GITHUB_REPOSITORY" --cleanup-tag -y; done
+
+  report:
+    name: Report the results
+    needs: [pick, quality-gate, windows, publish]
+    if: always() && needs.pick.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Post the statuses and record a release attempt
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          REPO_TOKEN: ${{ github.token }}
+          STATUS_SHA: ${{ needs.pick.outputs.status_sha }}
+          SHA: ${{ needs.pick.outputs.sha }}
+          GATE: ${{ needs.quality-gate.result }}
+          WINDOWS: ${{ needs.windows.result }}
+          PUBLISH: ${{ needs.publish.result }}
+          VERSION: ${{ needs.windows.outputs.version }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          state_of() { case "$1" in success) echo success ;; cancelled) echo error ;; *) echo failure ;; esac; }
+          post() {
+            [ -n "$STATUS_SHA" ] && [ -n "$GH_TOKEN" ] || return 0
+            gh api -X POST "repos/$SOURCE_REPO/statuses/$STATUS_SHA" \
+              -f state="$2" -f context="$1" -f target_url="$url" -f description="$3" >/dev/null
+          }
+          post quality-gate "$(state_of "$GATE")" "Linux: $GATE"
+          post windows "$(state_of "$WINDOWS")" "Windows: $WINDOWS"
+          [ "$RELEASE" = true ] || exit 0
+          result=failed
+          [ "$PUBLISH" = success ] && result=ok
+          if [ "$result" = ok ]; then post release success "RustEdit $VERSION on the Release"; else post release failure "Release not built"; fi
+          # status.json on the branch "status", for the home side's alert.
+          body=$(jq -cn --arg sha "$SHA" --arg version "$VERSION" --arg result "$result" --arg run "$url" \
+            '{sha: $sha, version: $version, result: $result, run: $run}')
+          current=$(GH_TOKEN="$REPO_TOKEN" gh api "repos/$GITHUB_REPOSITORY/contents/status.json?ref=status" -q .sha 2>/dev/null || true)
+          args=(-X PUT "repos/$GITHUB_REPOSITORY/contents/status.json" -f branch=status
+                -f message="status: $result ${SHA:0:7}" -f content="$(printf '%s' "$body" | base64 -w0)")
+          [ -n "$current" ] && args+=(-f sha="$current")
+          GH_TOKEN="$REPO_TOKEN" gh api "${args[@]}" >/dev/null
+          echo "$body"
