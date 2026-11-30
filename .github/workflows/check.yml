@@ -128,6 +128,23 @@ jobs:
             fi
           done
 
+      # The public repository is generated from this source (tools/public-export in RustLogView).
+      # Generate it and check it builds on its own, so a change that breaks or leaks into the
+      # public tree is stopped before it merges. The export prints file names only, never content.
+      - name: public export (dry run)
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: |
+          if [ ! -f tools/public-export/export.py ]; then
+            echo "No tools/public-export at this commit; skipped"
+            exit 0
+          fi
+          python3 tools/public-export/export.py --out "$RUNNER_TEMP/public" --prune-lock
+          cd "$RUNNER_TEMP/public"
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo test --workspace
+
   # Real Windows job (moved from RustLogView ci.yml and release.yml): links the Windows-only crates,
   # opens a window and presents a Direct2D frame (WARP, no GPU). For main it then builds the release.
   windows:
@@ -220,6 +237,63 @@ jobs:
           gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName -q '.[].tagName' \
             | { grep -vx "build-$SHA" || true; } \
             | while read -r t; do gh release delete "$t" -R "$GITHUB_REPOSITORY" --cleanup-tag -y; done
+
+  # Main only, after both gates: write the generated tree to the public repository as one commit.
+  # Secret PUBLIC_DEPLOY_KEY: deploy key with write access on PUBLIC_REPO.
+  public-export:
+    needs: [pick, quality-gate, windows]
+    if: inputs.release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: public-export
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.pick.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          path: source
+
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: "1.98"
+
+      - name: Export and push
+        env:
+          SHA: ${{ needs.pick.outputs.sha }}
+          SOURCE_KEY: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          PUBLIC_KEY: ${{ secrets.PUBLIC_DEPLOY_KEY }}
+          PUBLIC_REPO: kiyoteruhosoda/RustEdit
+        run: |
+          [ -f source/tools/public-export/export.py ] || { echo "No tools/public-export at this commit; skipped"; exit 0; }
+          [ -n "$PUBLIC_KEY" ] || { echo "::error::PUBLIC_DEPLOY_KEY is not set"; exit 1; }
+          umask 077
+          printf '%s\n' "$SOURCE_KEY" > "$RUNNER_TEMP/source_key"
+          printf '%s\n' "$PUBLIC_KEY" > "$RUNNER_TEMP/public_key"
+          ssh_with() { echo "ssh -i $1 -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"; }
+          # A later main commit exports itself; an older run finishing late must not overwrite it.
+          head=$(GIT_SSH_COMMAND="$(ssh_with "$RUNNER_TEMP/source_key")" \
+            git ls-remote "git@github.com:$SOURCE_REPO.git" refs/heads/main | cut -f1)
+          if [ "$head" != "$SHA" ]; then
+            echo "main has moved on to ${head:0:7}; that run exports it"
+            exit 0
+          fi
+          export GIT_SSH_COMMAND="$(ssh_with "$RUNNER_TEMP/public_key")"
+          git clone -q "git@github.com:$PUBLIC_REPO.git" public
+          cd public
+          git symbolic-ref HEAD refs/heads/main
+          python3 ../source/tools/public-export/export.py --source ../source --out . --prune-lock
+          git add -A
+          if git diff --cached --quiet; then
+            echo "The public tree is unchanged"
+            exit 0
+          fi
+          git -c user.name=kiyoteruhosoda -c user.email=73336615+kiyoteruhosoda@users.noreply.github.com \
+            commit -q -m "Sync from the source repository" -m "Source-Commit: $SHA"
+          git push -q origin HEAD:refs/heads/main
+          git log --stat -1 | tail -5
 
   report:
     name: Report the results
