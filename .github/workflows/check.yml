@@ -47,7 +47,8 @@ permissions:
   contents: write
 
 concurrency:
-  group: check-${{ inputs.status_sha || inputs.sha || 'main' }}
+  # One run per commit reported on; trial runs (status_sha none) group by the commit tested.
+  group: check-${{ (inputs.status_sha != '' && inputs.status_sha != 'none') && inputs.status_sha || inputs.sha || 'main' }}
   cancel-in-progress: true
 
 env:
