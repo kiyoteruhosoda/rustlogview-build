@@ -195,6 +195,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path $pack | Out-Null
           Copy-Item target/release/rustedit.exe $pack/
           Copy-Item LICENSE, README.md, docs/rustedit_ja.md, assets/fonts/OFL-Iosevka.txt $pack/
+          # Licences of the fonts built into rustedit.exe (older commits do not have them all).
+          Get-ChildItem assets/fonts/OFL-NotoSansJP.txt, assets/fonts/LICENSE-DejaVu.txt -ErrorAction SilentlyContinue | Copy-Item -Destination $pack/
           dotnet tool install -g vpk --version 1.2.158
           vpk pack --packId RustEdit --packVersion $ver --packTitle RustEdit --packDir $pack --mainExe rustedit.exe --icon assets/rustedit.ico --outputDir Releases
           Compress-Archive -Path Releases/RustEdit-win-Setup.exe -DestinationPath Releases/RustEdit-win-Setup.zip -Force
