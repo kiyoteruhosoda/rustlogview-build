@@ -92,6 +92,8 @@ jobs:
           repository: ${{ env.SOURCE_REPO }}
           ref: ${{ needs.pick.outputs.sha }}
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          # The coding-rules step compares this commit with its first parent.
+          fetch-depth: 2
 
       # The version is pinned here (same as the former rust:1.98-slim image).
       - uses: dtolnay/rust-toolchain@v1
@@ -103,6 +105,20 @@ jobs:
 
       - name: rustfmt
         run: cargo fmt --all -- --check
+
+      # Sizes, #[expect] markers and lint settings may not get worse than the first parent: main for
+      # the merge commit of a pull request, the previous main for a push. The parent's copy of the
+      # checker judges the change, so a change cannot loosen the checker that judges it.
+      - name: coding rules (size, markers, settings; compared with the parent commit)
+        run: |
+          if [ ! -f tools/rules/check.py ]; then
+            echo "No tools/rules at this commit; skipped"
+            exit 0
+          fi
+          python3 tools/rules/test_check.py
+          checker="$RUNNER_TEMP/check_base.py"
+          git show "HEAD^:tools/rules/check.py" > "$checker" 2>/dev/null || cp tools/rules/check.py "$checker"
+          python3 "$checker" --base "HEAD^"
 
       - name: clippy (deny warnings)
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -162,8 +178,11 @@ jobs:
           # The version is derived from the commit count (0.4.<n>).
           fetch-depth: ${{ inputs.release && '0' || '1' }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned like the Linux job: the lints are denied, so a newer clippy must not turn an
+      # unchanged tree red.
+      - uses: dtolnay/rust-toolchain@v1
         with:
+          toolchain: "1.98"
           components: clippy
 
       - uses: Swatinem/rust-cache@v2
