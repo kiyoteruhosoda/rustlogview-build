@@ -201,27 +201,30 @@ jobs:
         if: inputs.release
         run: cargo build --release -p rustedit
 
-      # Same packaging as the former release.yml: Velopack Setup (wrapped in a zip, since share
-      # cannot serve .exe), Portable and the update files.
-      - name: installer and update packages (Velopack)
+      # Packages for the updater (nolumia-update, which replaced Velopack: task #1039): the feed
+      # files (nupkg, releases.win.json), and the Setup and Portable zips for Share.
+      - name: installer and update packages (nolumia-pack)
         id: version
         if: inputs.release
         shell: pwsh
         run: |
           $count = git rev-list --count HEAD
           $ver = "0.4.$count"
-          $pack = "target/velopack-pack"
+          $pack = "target/release-pack"
           New-Item -ItemType Directory -Force -Path $pack | Out-Null
           Copy-Item target/release/rustedit.exe $pack/
           Copy-Item LICENSE, README.md, docs/rustedit_ja.md, assets/fonts/OFL-Iosevka.txt $pack/
           # Licences of the fonts built into rustedit.exe (older commits do not have them all).
           Get-ChildItem assets/fonts/OFL-NotoSansJP.txt, assets/fonts/LICENSE-DejaVu.txt -ErrorAction SilentlyContinue | Copy-Item -Destination $pack/
-          dotnet tool install -g vpk --version 1.2.158
-          vpk pack --packId RustEdit --packVersion $ver --packTitle RustEdit --packDir $pack --mainExe rustedit.exe --icon assets/rustedit.ico --outputDir Releases
-          Compress-Archive -Path Releases/RustEdit-win-Setup.exe -DestinationPath Releases/RustEdit-win-Setup.zip -Force
-          Remove-Item Releases/RustEdit-win-Setup.exe
+          cargo install --locked --git https://github.com/kiyoteruhosoda/nolumia-update --tag $env:NOLUMIA_UPDATE_TAG --features pack --root target/tools nolumia-update
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          target/tools/bin/nolumia-pack --id RustEdit --version $ver --title RustEdit --authors Nolumia --main-exe rustedit.exe --dir $pack --out Releases
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           Get-ChildItem Releases | Format-Table Name, Length
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+        env:
+          # The packer's version; keep it the same as the nolumia-update tag in RustLogView's Cargo.toml.
+          NOLUMIA_UPDATE_TAG: v0.1.0
 
       - name: Keep the packages for the publish job
         if: inputs.release
