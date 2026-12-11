@@ -197,6 +197,15 @@ jobs:
       - name: test
         run: cargo test --workspace --all-features -- --test-threads=1
 
+      # The version is derived from the commit count (0.4.<n>). The release build reads it as
+      # RUSTEDIT_VERSION to show it in About.
+      - name: version
+        if: inputs.release
+        shell: pwsh
+        run: |
+          $count = git rev-list --count HEAD
+          "RUSTEDIT_VERSION=0.4.$count" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       - name: build (release)
         if: inputs.release
         run: cargo build --release -p rustedit
@@ -208,8 +217,7 @@ jobs:
         if: inputs.release
         shell: pwsh
         run: |
-          $count = git rev-list --count HEAD
-          $ver = "0.4.$count"
+          $ver = $env:RUSTEDIT_VERSION
           $pack = "target/release-pack"
           New-Item -ItemType Directory -Force -Path $pack | Out-Null
           Copy-Item target/release/rustedit.exe $pack/
